@@ -12,13 +12,13 @@ import pandas as pd
 import time
 from utils import play_game, play_game2
 from game_environment import Snake, SnakeNumpy
-import tensorflow as tf
-from agent import DeepQLearningAgent, PolicyGradientAgent,\
-                AdvantageActorCriticAgent, mean_huber_loss
+import torch
+from agent import DeepQLearningAgent
 import json
 
 # some global variables
-tf.random.set_seed(42)
+torch.manual_seed(42)
+np.random.seed(42)
 version = 'v17.1'
 
 # get training configurations
@@ -40,50 +40,25 @@ games_eval = 8
 # setup the agent
 agent = DeepQLearningAgent(board_size=board_size, frames=frames, n_actions=n_actions, 
                            buffer_size=buffer_size, version=version)
-# agent = PolicyGradientAgent(board_size=board_size, frames=frames, n_actions=n_actions, 
-        # buffer_size=2000, version=version)
-# agent = AdvantageActorCriticAgent(board_size=board_size, frames=frames, n_actions=n_actions, 
-                                  # buffer_size=10000, version=version)
-# agent.print_models()
 
-# check in the same order as class hierarchy
-if(isinstance(agent, DeepQLearningAgent)):
-    agent_type = 'DeepQLearningAgent'
-if(isinstance(agent, PolicyGradientAgent)):
-    agent_type = 'PolicyGradientAgent'
-if(isinstance(agent, AdvantageActorCriticAgent)):
-    agent_type = 'AdvantageActorCriticAgent'
+# set and print agent type
+agent_type = 'DeepQLearningAgent'
 print('Agent is {:s}'.format(agent_type))
 
 # setup the epsilon range and decay rate for epsilon
 # define rewrad type and update frequency, see utils for more details
-if(agent_type in ['DeepQLearningAgent']):
-    epsilon, epsilon_end = 1, 0.01
-    reward_type = 'current'
-    sample_actions = False
-    n_games_training = 8*16
-    decay = 0.97
-    if(supervised):
-        # lower the epsilon since some starting policy has already been trained
-        epsilon = 0.01
-        # load the existing model from a supervised method
-        # or some other pretrained model
-        agent.load_model(file_path='models/{:s}'.format(version))
-        # agent.set_weights_trainable()
-if(agent_type in ['PolicyGradientAgent']):
-    epsilon, epsilon_end = -1, -1
-    reward_type = 'discounted_future'
-    sample_actions = True
-    exploration_threshold = 0.1
-    n_games_training = 16
-    decay = 1
-if(agent_type in ['AdvantageActorCriticAgent']):
-    epsilon, epsilon_end = -1, -1
-    reward_type = 'current'
-    sample_actions = True
-    exploration_threshold = 0.1
-    n_games_training = 32
-    decay = 1
+epsilon, epsilon_end = 1, 0.01
+reward_type = 'current'
+sample_actions = False
+n_games_training = 8*16
+decay = 0.97
+if(supervised):
+    # lower the epsilon since some starting policy has already been trained
+    epsilon = 0.01
+    # load the existing model from a supervised method
+    # or some other pretrained model
+    agent.load_model(file_path='models/{:s}'.format(version))
+    # agent.set_weights_trainable()
 
 # decay = np.exp(np.log((epsilon_end/epsilon))/episodes)
 

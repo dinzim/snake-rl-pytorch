@@ -7,59 +7,80 @@ import time
 import pickle
 from collections import deque
 import json
-import tensorflow as tf
-from tensorflow.keras.regularizers import l2
-from tensorflow.keras.optimizers import RMSprop, SGD, Adam
-import tensorflow.keras.backend as K
-from tensorflow.keras.layers import Input, Conv2D, Flatten, Dense, Softmax, MaxPool2D
-from tensorflow.keras import Model
-from tensorflow.keras.regularizers import l2
-# from tensorflow.keras.losses import Huber
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
 
-def huber_loss(y_true, y_pred, delta=1):
-    """Keras implementation for huber loss
+def huber_loss_torch(y_true, y_pred, delta=1.0):
+    """Torch implementation for huber loss
     loss = {
         0.5 * (y_true - y_pred)**2 if abs(y_true - y_pred) < delta
         delta * (abs(y_true - y_pred) - 0.5 * delta) otherwise
     }
     Parameters
     ----------
-    y_true : Tensor
-        The true values for the regression data
-    y_pred : Tensor
-        The predicted values for the regression data
+    y_true : The true values for the regression data
+    y_pred : The predicted values for the regression data
     delta : float, optional
         The cutoff to decide whether to use quadratic or linear loss
 
     Returns
     -------
-    loss : Tensor
-        loss values for all points
+    loss : loss values for all points
     """
-    error = (y_true - y_pred)
-    quad_error = 0.5*tf.math.square(error)
-    lin_error = delta*(tf.math.abs(error) - 0.5*delta)
-    # quadratic error, linear error
-    return tf.where(tf.math.abs(error) < delta, quad_error, lin_error)
+    error = y_true - y_pred #stays the same
+    abs_error = torch.abs(error) #using torch instead of tf
+    quad = 0.5 * error.pow(2)
+    lin = delta * (abs_error - 0.5 * delta)
+    return torch.where(abs_error < delta, quad, lin)
 
-def mean_huber_loss(y_true, y_pred, delta=1):
+def mean_huber_loss_torch(y_true, y_pred, delta=1.0):
     """Calculates the mean value of huber loss
 
     Parameters
     ----------
-    y_true : Tensor
-        The true values for the regression data
-    y_pred : Tensor
-        The predicted values for the regression data
+    y_true : The true values for the regression data
+    y_pred : The predicted values for the regression data
     delta : float, optional
         The cutoff to decide whether to use quadratic or linear loss
 
     Returns
     -------
-    loss : Tensor
-        average loss across points
+    loss : average loss across points
     """
-    return tf.reduce_mean(huber_loss(y_true, y_pred, delta))
+    return huber_loss_torch(y_true, y_pred, delta).mean() #return mean loss
+
+class DQNNetwork(nn.Module): #not using JSON file anymore
+    def __init__(self, board_size, n_frames, n_actions):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels=n_frames, out_channels=16, kernel_size=3)
+        self.conv2 = nn.Conv2d(in_channels=16, out_channels=32, kernel_size=3)
+        self.conv3 = nn.Conv2d(in_channels=32, out_channels=64, kernel_size=6)
+
+        # compute the flattened size after convs
+        with torch.no_grad(): #don't store gradients
+            dummy = torch.zeros(1, n_frames, board_size, board_size)
+            x = self._forward_convs(dummy) 
+            flat_size = x.view(1, -1).size(1) #outputs correct shape 
+
+        self.fc1 = nn.Linear(flat_size, 64)
+        self.fc_out = nn.Linear(64, n_actions) #outputs 4 actions in our case
+
+    def _forward_convs(self, x):
+        x = F.relu(self.conv1(x))
+        x = F.relu(self.conv2(x))
+        x = F.relu(self.conv3(x))
+        return x
+
+    def forward(self, x): #forward pass
+        #input shape: (batch size, channels, height, width)
+        x = self._forward_convs(x) #convolutions
+        x = x.view(x.size(0), -1) #flatten
+        x = F.relu(self.fc1(x)) #fully connected layer
+        x = self.fc_out(x)  # linear, Q-values for each action
+        return x
+
 
 class Agent():
     """Base class for all agents
@@ -275,21 +296,23 @@ class DeepQLearningAgent(Agent):
     def __init__(self, board_size=10, frames=4, buffer_size=10000,
                  gamma=0.99, n_actions=3, use_target_net=True,
                  version=''):
-        """Initializer for DQN agent, arguments are same as Agent class
-        except use_target_net is by default True and we call and additional
-        reset models method to initialize the DQN networks
-        """
         Agent.__init__(self, board_size=board_size, frames=frames, buffer_size=buffer_size,
-                 gamma=gamma, n_actions=n_actions, use_target_net=use_target_net,
-                 version=version)
-        self.reset_models()
+                       gamma=gamma, n_actions=n_actions, use_target_net=use_target_net,
+                       version=version)  #initialize agent
+
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu") #choose device
+        self.reset_models() #create pytorch network and optimizer
 
     def reset_models(self):
-        """ Reset all the models by creating new graphs"""
-        self._model = self._agent_model()
-        if(self._use_target_net):
-            self._target_net = self._agent_model()
-            self.update_target_net()
+        """ Reset all the models by creating new networks """
+        self._model = DQNNetwork(self._board_size, self._n_frames, self._n_actions).to(self.device) #main network
+        if self._use_target_net:
+            self._target_net = DQNNetwork(self._board_size, self._n_frames, self._n_actions).to(self.device)
+            self.update_target_net() #target network
+
+        # optimizer & loss
+        self._optimizer = optim.RMSprop(self._model.parameters(), lr=5e-4)
+        self._criterion = mean_huber_loss_torch
 
     def _prepare_input(self, board):
         """Reshape input and normalize
@@ -310,28 +333,21 @@ class DeepQLearningAgent(Agent):
         return board.copy()
 
     def _get_model_outputs(self, board, model=None):
-        """Get action values from the DQN model
+        """Get action values from the DQN model"""
+        if board.ndim == 3: #ensure shape (B, H, W, C)
+            board = board.reshape((1,) + self._input_shape)
+        board = self._normalize_board(board.copy()) #normalizes values
 
-        Parameters
-        ----------
-        board : Numpy array
-            The board state for which to predict action values
-        model : TensorFlow Graph, optional
-            The graph to use for prediction, model or target network
-
-        Returns
-        -------
-        model_outputs : Numpy array
-            Predicted model outputs on board, 
-            of shape board.shape[0] * num actions
-        """
-        # to correct dimensions and normalize
-        board = self._prepare_input(board)
-        # the default model to use
         if model is None:
             model = self._model
-        model_outputs = model.predict_on_batch(board)
-        return model_outputs
+
+        model.eval()
+        with torch.no_grad():
+            # board: (B, H, W, C) -> (B, C, H, W)
+            x = torch.from_numpy(board).float().permute(0, 3, 1, 2).to(self.device)
+            outputs = model(x).cpu().numpy()
+
+        return outputs
 
     def _normalize_board(self, board):
         """Normalize the board before input to the network
@@ -450,52 +466,32 @@ class DeepQLearningAgent(Agent):
         return model_outputs
 
     def save_model(self, file_path='', iteration=None):
-        """Save the current models to disk using tensorflow's
-        inbuilt save model function (saves in h5 format)
-        saving weights instead of model as cannot load compiled
-        model with any kind of custom object (loss or metric)
-        
-        Parameters
-        ----------
-        file_path : str, optional
-            Path where to save the file
-        iteration : int, optional
-            Iteration number to tag the file name with, if None, iteration is 0
-        """
-        if(iteration is not None):
+        if iteration is not None:
             assert isinstance(iteration, int), "iteration should be an integer"
         else:
             iteration = 0
-        self._model.save_weights("{}/model_{:04d}.h5".format(file_path, iteration))
-        if(self._use_target_net):
-            self._target_net.save_weights("{}/model_{:04d}_target.h5".format(file_path, iteration))
+
+        torch.save(self._model.state_dict(),
+                   "{}/model_{:04d}.pth".format(file_path, iteration))
+        if self._use_target_net:
+            torch.save(self._target_net.state_dict(),
+                       "{}/model_{:04d}_target.pth".format(file_path, iteration))
+
 
     def load_model(self, file_path='', iteration=None):
-        """ load any existing models, if available """
-        """Load models from disk using tensorflow's
-        inbuilt load model function (model saved in h5 format)
-        
-        Parameters
-        ----------
-        file_path : str, optional
-            Path where to find the file
-        iteration : int, optional
-            Iteration number the file is tagged with, if None, iteration is 0
-
-        Raises
-        ------
-        FileNotFoundError
-            The file is not loaded if not found and an error message is printed,
-            this error does not affect the functioning of the program
-        """
-        if(iteration is not None):
+        if iteration is not None:
             assert isinstance(iteration, int), "iteration should be an integer"
         else:
             iteration = 0
-        self._model.load_weights("{}/model_{:04d}.h5".format(file_path, iteration))
-        if(self._use_target_net):
-            self._target_net.load_weights("{}/model_{:04d}_target.h5".format(file_path, iteration))
-        # print("Couldn't locate models at {}, check provided path".format(file_path))
+
+        self._model.load_state_dict(
+            torch.load("{}/model_{:04d}.pth".format(file_path, iteration), map_location=self.device)
+        )
+        if self._use_target_net:
+            self._target_net.load_state_dict(
+                torch.load("{}/model_{:04d}_target.pth".format(file_path, iteration), map_location=self.device)
+            )
+
 
     def print_models(self):
         """Print the current models using summary method"""
@@ -506,61 +502,45 @@ class DeepQLearningAgent(Agent):
             print(self._target_net.summary())
 
     def train_agent(self, batch_size=32, num_games=1, reward_clip=False):
-        """Train the model by sampling from buffer and return the error.
-        We are predicting the expected future discounted reward for all
-        actions with our model. The target for training the model is calculated
-        in two parts:
-        1) dicounted reward = current reward + 
-                        (max possible reward in next state) * gamma
-           the next reward component is calculated using the predictions
-           of the target network (for stability)
-        2) rewards for only the action take are compared, hence while
-           calculating the target, set target value for all other actions
-           the same as the model predictions
-        
-        Parameters
-        ----------
-        batch_size : int, optional
-            The number of examples to sample from buffer, should be small
-        num_games : int, optional
-            Not used here, kept for consistency with other agents
-        reward_clip : bool, optional
-            Whether to clip the rewards using the numpy sign command
-            rewards > 0 -> 1, rewards <0 -> -1, rewards == 0 remain same
-            this setting can alter the learned behaviour of the agent
+        s, a, r, next_s, done, legal_moves = self._buffer.sample(batch_size) #sample from buffer
 
-        Returns
-        -------
-            loss : float
-            The current error (error metric is defined in reset_models)
-        """
-        s, a, r, next_s, done, legal_moves = self._buffer.sample(batch_size)
-        if(reward_clip):
+        if reward_clip: #clip rewards
             r = np.sign(r)
-        # calculate the discounted reward, and then train accordingly
+
+        #calculate discounted reward
         current_model = self._target_net if self._use_target_net else self._model
         next_model_outputs = self._get_model_outputs(next_s, current_model)
-        # our estimate of expexted future discounted reward
+
         discounted_reward = r + \
-            (self._gamma * np.max(np.where(legal_moves==1, next_model_outputs, -np.inf), 
-                                  axis = 1)\
-                                  .reshape(-1, 1)) * (1-done)
-        # create the target variable, only the column with action has different value
-        target = self._get_model_outputs(s)
-        # we bother only with the difference in reward estimate at the selected action
-        target = (1-a)*target + a*discounted_reward
-        # fit
-        loss = self._model.train_on_batch(self._normalize_board(s), target)
-        # loss = round(loss, 5)
-        return loss
+            (self._gamma * np.max(
+                np.where(legal_moves == 1, next_model_outputs, -np.inf),
+                axis=1
+            ).reshape(-1, 1)) * (1 - done)
+
+        #create target: only update chosen action column
+        target_np = self._get_model_outputs(s)
+        target_np = (1 - a) * target_np + a * discounted_reward
+
+        #pytorch training step
+        self._model.train()
+        self._optimizer.zero_grad()
+
+        s_norm = self._normalize_board(s.astype(np.float32)) #normalize
+        #(B, H, W, C) -> (B, C, H, W)
+        x = torch.from_numpy(s_norm).permute(0, 3, 1, 2).to(self.device) #convert
+        target = torch.from_numpy(target_np).float().to(self.device)
+
+        pred = self._model(x) #forward pass
+        loss = self._criterion(target, pred) #loss computation
+        loss.backward() #backpropagation
+        self._optimizer.step() #optimizing
+
+        return float(loss.item())
 
     def update_target_net(self):
-        """Update the weights of the target network, which is kept
-        static for a few iterations to stabilize the other network.
-        This should not be updated very frequently
-        """
-        if(self._use_target_net):
-            self._target_net.set_weights(self._model.get_weights())
+        if self._use_target_net:
+            self._target_net.load_state_dict(self._model.state_dict())
+
 
     def compare_weights(self):
         """Simple utility function to heck if the model and target 
